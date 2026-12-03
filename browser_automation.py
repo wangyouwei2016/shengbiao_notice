@@ -16,13 +16,16 @@ class BrowserAutomation:
     def __init__(self):
         self.solver = CaptchaSolver()
 
-    def login_and_fetch_orders(self, since: str | None = None) -> list[dict]:
+    def login_and_fetch_orders(
+        self, since: str | None = None, seen_order_nos: set | None = None
+    ) -> list[dict]:
         """
         登录并获取新订单的完整信息。
 
         Args:
             since: 上次检查时间 "YYYY-MM-DD HH:MM:SS"。
                    如果为 None，则只获取当天的前 10 条订单作为基线。
+            seen_order_nos: 已推送过的订单号集合，用于去重。
         Returns:
             新订单列表，每个订单包含完整的 10 个字段 + 药品明细。
         """
@@ -64,7 +67,7 @@ class BrowserAutomation:
                             raise FetchOrdersError(last_err)
 
                         # Step 3: 扫描新订单
-                        return self._fetch_new_orders(page, since)
+                        return self._fetch_new_orders(page, since, seen_order_nos)
                     except FetchOrdersError as e:
                         last_err = str(e)
                         logger.warning(
@@ -301,27 +304,68 @@ class BrowserAutomation:
     # ──────────────────────────────────────────────
 
     def _fetch_new_orders(
-        self, page: Page, since: str | None
+        self, page: Page, since: str | None, seen_order_nos: set | None = None
     ) -> list[dict]:
         """
         从列表页按发送时间（倒序排列）扫描订单。
-        遇到发送时间 <= since 的条目时立即终止扫描。
+        遇到发送时间 < since 的条目时立即终止扫描（同秒订单仍继续扫描，
+        避免漏掉与基线同秒但未推送过的订单）。
         对每个新订单，点击其订单编号进入详情页抓取完整信息。
+
+        Args:
+            since: 上次检查时间 "YYYY-MM-DD HH:MM:SS"。
+            seen_order_nos: 已推送过的订单号集合，用于去重，避免同秒订单
+                            或基线漂移导致重复/漏推送。
         """
         orders = []
+        seen_order_nos = seen_order_nos or set()
 
-        # 确认表格加载
+        # 确认表格加载完成。注意：必须区分"表格未加载（异常）"和"表格已加载
+        # 但无数据（真空）"。前者应抛错让上层保留基线，后者才返回空列表。
         try:
             page.locator(".el-table__body tbody tr").first.wait_for(
                 state="visible", timeout=10000
             )
         except Exception:
-            logger.info("列表无数据或加载超时")
-            return []
+            logger.error("订单列表表格未加载出来（10s 超时），视为抓取失败")
+            try:
+                config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+                page.screenshot(
+                    path=str(config.LOG_DIR / "order_list_load_fail.png")
+                )
+            except Exception:
+                pass
+            raise FetchOrdersError("订单列表表格未加载出来")
 
         rows = page.locator(".el-table__body tbody tr").all()
         total_rows = len(rows)
+
+        # 网站列表存在间歇性返回 0 条的情况（实际有数据但渲染丢失）。
+        # 当首次读到 0 条时，等待后重查一次，避免误判为"无新订单"导致漏单。
+        if total_rows == 0:
+            logger.warning(
+                "首次读取到 0 条记录，疑似列表渲染异常，等待 2s 后重查..."
+            )
+            time.sleep(2)
+            rows = page.locator(".el-table__body tbody tr").all()
+            total_rows = len(rows)
+            if total_rows == 0:
+                logger.warning("重查后仍为 0 条记录")
+            else:
+                logger.info(f"重查成功，列表共有 {total_rows} 条记录")
+
         logger.info(f"当前列表页共有 {total_rows} 条记录")
+
+        # 如果非首次运行（有基线）却读到 0 条，视为抓取异常，
+        # 抛错让上层保留基线，避免漏单。
+        if total_rows == 0 and since:
+            raise FetchOrdersError(
+                "订单列表为空但存在历史基线，疑似列表加载异常，保留基线待下次重试"
+            )
+
+        # 重新定位 rows（防止 wait_for 后 DOM 尚未稳定导致 .all() 返回空）
+        rows = page.locator(".el-table__body tbody tr").all()
+        total_rows = len(rows)
 
         since_dt = None
         if since:
@@ -352,10 +396,17 @@ class BrowserAutomation:
                 logger.warning(f"无法解析时间: {send_time_str}")
                 continue
 
-            # 如果存在基线时间，且当前订单时间 <= 基线时间，则因为是倒序排列，后续订单肯定更早，直接终止！
-            if since_dt and send_dt <= since_dt:
+            # 已推送过的订单（订单号去重），跳过但继续扫描
+            # （不 break，因为列表顺序不保证严格倒序）
+            if order_no in seen_order_nos:
+                logger.info(f"条目 [{order_no}] 已推送过，跳过")
+                continue
+
+            # 如果存在基线时间，且当前订单时间严格小于基线时间，则停止扫描。
+            # 注意：使用严格小于而非 <=，避免漏掉与基线同秒的新订单。
+            if since_dt and send_dt < since_dt:
                 logger.info(
-                    f"条目 [{order_no}] 时间 {send_time_str} <= 上次检查时间 {since}，停止扫描后续记录。"
+                    f"条目 [{order_no}] 时间 {send_time_str} < 上次检查时间 {since}，停止扫描后续记录。"
                 )
                 break
 

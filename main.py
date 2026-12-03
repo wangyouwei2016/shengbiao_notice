@@ -58,12 +58,17 @@ def check_orders(force: bool = False):
     automation = BrowserAutomation()
 
     try:
-        # 1. 获取上次检查时间
+        # 1. 获取上次检查时间 & 已推送订单号集合（去重）
         last_check = checker.get_last_check_time()
-        logger.info(f"上次检查基线: {last_check or '无（首次运行）'}")
+        seen_order_nos = checker.get_seen_order_nos()
+        logger.info(
+            f"上次检查基线: {last_check or '无（首次运行）'} | 已推送订单号集合: {len(seen_order_nos)} 条"
+        )
 
         # 2. 登录并抓取新订单
-        new_orders = automation.login_and_fetch_orders(since=last_check)
+        new_orders = automation.login_and_fetch_orders(
+            since=last_check, seen_order_nos=seen_order_nos
+        )
         logger.info(f"本次发现新订单数量: {len(new_orders)}")
 
         # 3. 推送通知
@@ -77,8 +82,17 @@ def check_orders(force: bool = False):
         else:
             logger.info("暂无新增订单")
 
-        # 4. 更新检查时间基线（无新订单 或 推送成功时更新）
-        if not new_orders or push_ok:
+        # 4. 更新检查时间基线与已推送订单号集合
+        #    - 加载失败（FetchOrdersError）已在外层 except 捕获，不会走到这里
+        #    - 推送失败时保留基线，下次重试
+        #    - 推送成功时把新订单号写入 seen_orders，并推进时间基线
+        #    - 无新订单时也推进时间基线（避免下次重复扫描）
+        if not new_orders:
+            checker.update_last_check_time()
+        elif push_ok:
+            checker.add_seen_order_nos(
+                [o.get("order_no", "") for o in new_orders if o.get("order_no")]
+            )
             checker.update_last_check_time()
 
     except FetchOrdersError as e:
