@@ -83,17 +83,20 @@ def check_orders(force: bool = False):
             logger.info("暂无新增订单")
 
         # 4. 更新检查时间基线与已推送订单号集合
-        #    - 加载失败（FetchOrdersError）已在外层 except 捕获，不会走到这里
+        #    - 抓取失败（FetchOrdersError）已在外层 except 捕获，不会走到这里
         #    - 推送失败时保留基线，下次重试
         #    - 推送成功时把新订单号写入 seen_orders，并推进时间基线
-        #    - 无新订单时也推进时间基线（避免下次重复扫描）
+        #    - 无新订单时也推进时间基线（列表已全量扫描，不存在因 break 漏单）
         if not new_orders:
+            logger.info("暂无新增订单，推进检查基线")
             checker.update_last_check_time()
         elif push_ok:
             checker.add_seen_order_nos(
                 [o.get("order_no", "") for o in new_orders if o.get("order_no")]
             )
             checker.update_last_check_time()
+        else:
+            logger.warning("推送失败，保留基线等待下次重试")
 
     except FetchOrdersError as e:
         # 抓取失败时不得推进检查基线，否则失败窗口内的订单会被永久漏掉

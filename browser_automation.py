@@ -330,9 +330,8 @@ class BrowserAutomation:
         self, page: Page, since: str | None, seen_order_nos: set | None = None
     ) -> list[dict]:
         """
-        从列表页按发送时间（倒序排列）扫描订单。
-        遇到发送时间 < since 的条目时立即终止扫描（同秒订单仍继续扫描，
-        避免漏掉与基线同秒但未推送过的订单）。
+        从列表页扫描订单。遍历全部行，不因遇到旧订单而提前终止，
+        避免列表非严格倒序时漏掉排在旧订单之后的新订单。
         对每个新订单，点击其订单编号进入详情页抓取完整信息。
 
         Args:
@@ -397,6 +396,8 @@ class BrowserAutomation:
         # 记录待进入详情的行索引
         new_indices = []
 
+        skipped_old = 0  # 因时间过旧被跳过的行数（用于判断是否推进基线）
+
         for idx, row in enumerate(rows):
             tds = row.locator("td").all()
             if len(tds) < 7:
@@ -407,6 +408,15 @@ class BrowserAutomation:
             amount = tds[3].inner_text().strip()
             send_time_str = tds[5].inner_text().strip()
 
+            # 订单号或时间为空：可能是表结构变化或渲染异常，
+            # 记录 ERROR 并跳过该行，避免静默漏单。
+            if not order_no or not send_time_str:
+                logger.error(
+                    f"行 {idx} 字段为空: order_no='{order_no}' send_time='{send_time_str}' "
+                    f"td数={len(tds)}，疑似表结构变化，请检查列索引"
+                )
+                continue
+
             try:
                 send_dt = datetime.strptime(
                     send_time_str, "%Y-%m-%d %H:%M:%S"
@@ -416,29 +426,34 @@ class BrowserAutomation:
                 continue
 
             # 已推送过的订单（订单号去重），跳过但继续扫描
-            # （不 break，因为列表顺序不保证严格倒序）
             if order_no in seen_order_nos:
                 logger.info(f"条目 [{order_no}] 已推送过，跳过")
                 continue
 
-            # 如果存在基线时间，且当前订单时间严格小于基线时间，则停止扫描。
-            # 注意：使用严格小于而非 <=，避免漏掉与基线同秒的新订单。
+            # 订单时间早于基线：跳过但继续扫描后续行。
+            # 注意：不 break，因为列表顺序不保证严格倒序，break 会导致
+            # 排在旧订单后面的新订单被永久漏掉。
             if since_dt and send_dt < since_dt:
                 logger.info(
-                    f"条目 [{order_no}] 时间 {send_time_str} < 上次检查时间 {since}，停止扫描后续记录。"
+                    f"条目 [{order_no}] 时间 {send_time_str} < 上次检查时间 {since}，跳过。"
                 )
-                break
+                skipped_old += 1
+                continue
 
             logger.info(
                 f"🆕 发现新订单: {order_no} | {hospital} | 金额: ¥{amount} | 发送时间: {send_time_str}"
             )
             new_indices.append(idx)
 
-            # 如果是首次运行（since 为 None），避免一次性推送所有历史订单，只取最新一条或者当天的订单
+            # 如果是首次运行（since 为 None），避免一次性推送所有历史订单
             if since_dt is None:
-                # 首次运行，只取第 1 条作为测试/初始
                 logger.info("首次运行无历史检查记录，将仅处理最新的 1 条订单")
                 break
+
+        logger.info(
+            f"扫描完成: 共 {total_rows} 行，新订单 {len(new_indices)} 条，"
+            f"因时间过旧跳过 {skipped_old} 条"
+        )
 
         # 逐个点击进入详情页抓取完整信息
         for row_idx in new_indices:
