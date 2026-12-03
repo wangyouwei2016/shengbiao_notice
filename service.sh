@@ -8,7 +8,24 @@ cd "$SCRIPT_DIR"
 
 PID_FILE="$SCRIPT_DIR/data/order-checker.pid"
 LOG_FILE="$SCRIPT_DIR/logs/app.log"
-PYTHON_BIN="$SCRIPT_DIR/venv/bin/python"
+ERR_LOG_FILE="$SCRIPT_DIR/logs/daemon_stderr.log"
+
+if [ -x "$SCRIPT_DIR/venv/bin/python" ]; then
+    PYTHON_BIN="$SCRIPT_DIR/venv/bin/python"
+elif [ -x "$SCRIPT_DIR/.venv/bin/python" ]; then
+    PYTHON_BIN="$SCRIPT_DIR/.venv/bin/python"
+elif command -v python3 &>/dev/null; then
+    PYTHON_BIN="$(command -v python3)"
+else
+    PYTHON_BIN="$SCRIPT_DIR/venv/bin/python"
+fi
+
+ensure_python() {
+    if [ ! -x "$PYTHON_BIN" ]; then
+        echo "❌ 未找到可用的 Python 解释器 ($PYTHON_BIN)，请先运行: bash deploy.sh"
+        exit 1
+    fi
+}
 
 mkdir -p "$SCRIPT_DIR/data" "$SCRIPT_DIR/logs"
 
@@ -31,9 +48,9 @@ get_pid() {
             return 0
         fi
     fi
-    # 备用方案：通过进程名检查
+    # 备用方案：匹配常驻守护进程（排除 --once / --test* 临时命令）
     local process_pid
-    process_pid=$(pgrep -f "$PYTHON_BIN main.py" | head -n 1)
+    process_pid=$(pgrep -f "python.*main\.py$" | head -n 1)
     if [ -n "$process_pid" ]; then
         echo "$process_pid"
         return 0
@@ -62,12 +79,15 @@ start() {
         fi
     fi
 
+    ensure_python
     echo "🚀 正在启动订单监控服务 (nohup 模式)..."
     export PYTHONUNBUFFERED=1
     export HEADLESS=true
     export TZ=Asia/Shanghai
+    # 由 Python RotatingFileHandler 独占写入 app.log，避免外部 >> 重复写或破坏日志轮转
+    export NO_STDOUT_LOG=1
 
-    nohup "$PYTHON_BIN" main.py >> "$LOG_FILE" 2>&1 &
+    nohup "$PYTHON_BIN" main.py >/dev/null 2>> "$ERR_LOG_FILE" &
     local new_pid=$!
     echo "$new_pid" > "$PID_FILE"
     sleep 2
@@ -76,7 +96,9 @@ start() {
         echo "✅ 服务启动成功 (PID: $new_pid)"
         echo "📄 日志输出至: $LOG_FILE"
     else
-        echo "❌ 服务启动失败，请检查日志: $LOG_FILE"
+        echo "❌ 服务启动失败，最近错误输出:"
+        [ -s "$ERR_LOG_FILE" ] && tail -n 10 "$ERR_LOG_FILE"
+        [ -s "$LOG_FILE" ] && tail -n 10 "$LOG_FILE"
         exit 1
     fi
 }
@@ -151,16 +173,19 @@ status() {
 }
 
 test_notify() {
+    ensure_python
     echo "📨 正在发送微信测试通知..."
     "$PYTHON_BIN" main.py --test-notify
 }
 
 test_mock_order() {
+    ensure_python
     echo "📦 正在发送模拟订单测试卡片..."
     "$PYTHON_BIN" main.py --test-order
 }
 
 once() {
+    ensure_python
     echo "🔍 正在执行单次订单检查测试（忽略工作时间限制）..."
     "$PYTHON_BIN" main.py --once
 }

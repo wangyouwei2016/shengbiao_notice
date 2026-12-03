@@ -1,30 +1,77 @@
+from __future__ import annotations
+
+import contextlib
 import logging
+import os
 import sys
-from logging.handlers import RotatingFileHandler
 from datetime import datetime
-from apscheduler.schedulers.blocking import BlockingScheduler
-from apscheduler.triggers.cron import CronTrigger
+from logging.handlers import RotatingFileHandler
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows 环境兼容兜底
+    fcntl = None  # type: ignore[assignment]
+
 from browser_automation import BrowserAutomation, FetchOrdersError
-from order_checker import OrderChecker
 from notifier import WeChatNotifier
+from order_checker import OrderChecker
 import config
 
 # ──── 日志配置 ────
-# 注意：service.sh 通过 nohup >> app.log 重定向 stdout，若同时配置 StreamHandler
-# 会导致每条日志写入两次。因此这里只配置 RotatingFileHandler，stdout 不再写日志。
+# service.sh 的 nohup 模式会设置 NO_STDOUT_LOG=1 并将 stdout 重定向到 /dev/null，
+# 从而既避免日志重复写入，又保护 RotatingFileHandler 的文件轮转不被外部 >> 破坏；
+# 而在命令行交互 (--once / --test-notify) 或 systemd (journalctl) 下则保留控制台输出。
 config.LOG_DIR.mkdir(parents=True, exist_ok=True)
-_file_handler = RotatingFileHandler(
-    config.LOG_DIR / "app.log",
-    maxBytes=5 * 1024 * 1024,
-    backupCount=3,
-    encoding="utf-8",
-)
+_handlers: list[logging.Handler] = [
+    RotatingFileHandler(
+        config.LOG_DIR / "app.log",
+        maxBytes=5 * 1024 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
+]
+if os.getenv("NO_STDOUT_LOG") != "1":
+    _handlers.append(logging.StreamHandler(sys.stdout))
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[_file_handler],
+    handlers=_handlers,
 )
 logger = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _single_instance_lock():
+    """
+    进程级排他锁：防止后台守护任务与手动 `--once` 并发运行，
+    避免同一医保账号双会话互踢或重复推送同一笔订单。
+    """
+    if fcntl is None:
+        yield True
+        return
+
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fd = open(config.LOCK_FILE, "a+", encoding="utf-8")
+    acquired = False
+    try:
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+            lock_fd.seek(0)
+            lock_fd.truncate()
+            lock_fd.write(f"{os.getpid()}\n")
+            lock_fd.flush()
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        lock_fd.close()
 
 
 def is_within_work_hours(dt: datetime) -> bool:
@@ -33,84 +80,165 @@ def is_within_work_hours(dt: datetime) -> bool:
     """
     start_hour = config.WORK_HOUR_START
     end_hour = config.WORK_HOUR_END
-    # 例如 8 <= hour < 18，或者正好是 18:00:xx
     return (start_hour <= dt.hour < end_hour) or (
         dt.hour == end_hour and dt.minute == 0
     )
+
+
+def build_schedule_trigger():
+    """
+    根据 config.CHECK_INTERVAL 与工作时段构建调度触发器：
+    - 当 CHECK_INTERVAL 可整除 60（如 5/10/15/20/30 分钟）时，使用精准对齐刻度的 CronTrigger，
+      且结束小时仅在 :00 整点执行收尾检查（不再于 18:15/18:30/18:45 空跑打日志）。
+    - 其他间隔使用 IntervalTrigger，由 check_orders 内部校验工作时间窗口。
+    """
+    from apscheduler.triggers.combining import OrTrigger
+    from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.interval import IntervalTrigger
+
+    interval = config.CHECK_INTERVAL
+    start_h = max(0, min(23, config.WORK_HOUR_START))
+    end_h = max(start_h, min(23, config.WORK_HOUR_END))
+
+    if 0 < interval < 60 and 60 % interval == 0:
+        if start_h < end_h:
+            return OrTrigger(
+                [
+                    CronTrigger(
+                        hour=f"{start_h}-{end_h - 1}",
+                        minute=f"*/{interval}",
+                    ),
+                    CronTrigger(hour=str(end_h), minute="0"),
+                ]
+            )
+        return CronTrigger(hour=str(start_h), minute="0")
+
+    if interval == 60:
+        return CronTrigger(hour=f"{start_h}-{end_h}", minute="0")
+
+    return IntervalTrigger(minutes=interval)
+
+
+def _handle_check_failure(
+    checker: OrderChecker, notifier: WeChatNotifier, err_msg: str
+) -> None:
+    """统一处理抓取/运行异常：按冷却策略推送微信告警，防止平台维护期间告警刷屏。"""
+    try:
+        should_send, failures = checker.prepare_error_alert(err_msg)
+        if not should_send:
+            logger.warning(
+                f"🔕 连续第 {failures} 次异常，处于 {config.ERROR_ALERT_COOLDOWN_MINUTES} 分钟告警冷却期内，跳过微信重复告警"
+            )
+            return
+        if notifier.send_error(err_msg, consecutive_failures=failures):
+            checker.mark_error_alert_sent()
+    except Exception as notify_err:
+        logger.warning(f"发送异常告警时出错: {notify_err}")
 
 
 def check_orders(force: bool = False):
     """主任务：检查新订单并推送到微信"""
     now = datetime.now()
 
-    # 工作时间窗口校验
     if not force and not is_within_work_hours(now):
         logger.info(
             f"当前时间 {now.strftime('%H:%M')}，非工作时间（{config.WORK_HOUR_START}:00 - {config.WORK_HOUR_END}:00），跳过本次检查。"
         )
         return
 
-    logger.info("=" * 60)
-    logger.info(f"🔍 开始执行订单检查任务 ({now.strftime('%Y-%m-%d %H:%M:%S')})...")
-
-    checker = OrderChecker()
-    notifier = WeChatNotifier()
-    automation = BrowserAutomation()
-
-    try:
-        # 1. 获取上次检查时间 & 已推送订单号集合（去重）
-        last_check = checker.get_last_check_time()
-        seen_order_nos = checker.get_seen_order_nos()
-        logger.info(
-            f"上次检查基线: {last_check or '无（首次运行）'} | 已推送订单号集合: {len(seen_order_nos)} 条"
-        )
-
-        # 2. 登录并抓取新订单
-        new_orders = automation.login_and_fetch_orders(
-            since=last_check, seen_order_nos=seen_order_nos
-        )
-        logger.info(f"本次发现新订单数量: {len(new_orders)}")
-
-        # 3. 推送通知
-        push_ok = True
-        if new_orders:
-            push_ok = notifier.send_orders(new_orders)
-            if push_ok:
-                logger.info(f"📱 成功推送 {len(new_orders)} 条订单至微信")
-            else:
-                logger.warning("⚠️ 微信推送未成功，请检查 PushPlus Token 配置")
-        else:
-            logger.info("暂无新增订单")
-
-        # 4. 更新检查时间基线与已推送订单号集合
-        #    - 抓取失败（FetchOrdersError）已在外层 except 捕获，不会走到这里
-        #    - 推送失败时保留基线，下次重试
-        #    - 推送成功时把新订单号写入 seen_orders，并推进时间基线
-        #    - 无新订单时也推进时间基线（列表已全量扫描，不存在因 break 漏单）
-        if not new_orders:
-            logger.info("暂无新增订单，推进检查基线")
-            checker.update_last_check_time()
-        elif push_ok:
-            checker.add_seen_order_nos(
-                [o.get("order_no", "") for o in new_orders if o.get("order_no")]
+    with _single_instance_lock() as acquired:
+        if not acquired:
+            logger.warning(
+                "⏳ 检测到已有订单检查进程正在运行中，跳过本次并发执行以避免登录会话冲突。"
             )
-            checker.update_last_check_time()
-        else:
-            logger.warning("推送失败，保留基线等待下次重试")
+            return
 
-    except FetchOrdersError as e:
-        # 抓取失败时不得推进检查基线，否则失败窗口内的订单会被永久漏掉
-        logger.error(f"💥 本次抓取失败，保留原检查基线: {e}", exc_info=True)
+        logger.info("=" * 60)
+        logger.info(
+            f"🔍 开始执行订单检查任务 ({now.strftime('%Y-%m-%d %H:%M:%S')})..."
+        )
+
+        checker = OrderChecker()
+        notifier = WeChatNotifier()
+        automation = BrowserAutomation()
+
         try:
-            notifier.send_error(str(e))
-        except Exception:
-            pass
-    except Exception as e:
-        logger.error(f"💥 检查任务异常: {e}", exc_info=True)
-        try:
-            notifier.send_error(str(e))
-        except Exception:
-            pass
+            # 1. 获取上次检查时间 & 已推送订单号集合（去重）
+            last_check = checker.get_last_check_time()
+            seen_order_nos = checker.get_seen_order_nos()
+            logger.info(
+                f"上次检查基线: {last_check or '无（首次运行）'} | "
+                f"回溯缓冲: {config.LOOKBACK_BUFFER_MINUTES} 分钟 | "
+                f"已推送去重集合: {len(seen_order_nos)} 条"
+            )
+
+            # 2. 登录并抓取新订单（带扫描起始时间与部分失败标记）
+            result = automation.fetch_orders_with_meta(
+                since=last_check, seen_order_nos=seen_order_nos
+            )
+            new_orders = result.orders
+            logger.info(f"本次成功获取新订单详情数量: {len(new_orders)}")
+
+            # 首次运行时，先把其余存量历史单号写入 seen_orders，防止乱序列表后续误推历史单
+            if result.baseline_seen_nos:
+                checker.add_seen_order_nos(result.baseline_seen_nos)
+
+            # 3. 分批推送通知，并优先将已成功推送的单号落盘去重
+            all_push_ok = True
+            if new_orders:
+                all_push_ok, pushed_nos = notifier.send_orders_in_batches(
+                    new_orders
+                )
+                if pushed_nos:
+                    checker.add_seen_order_nos(pushed_nos)
+
+                if all_push_ok:
+                    logger.info(f"📱 成功推送 {len(new_orders)} 条订单至微信")
+                else:
+                    logger.warning(
+                        f"⚠️ 微信推送未全部成功（已推送 {len(pushed_nos)}/{len(new_orders)} 条），请检查 PushPlus 配置或网络"
+                    )
+            else:
+                logger.info("暂无新增订单")
+
+            # 4. 更新检查时间基线：
+            #    - 仅当推送全部成功 且 详情抓取无部分失败时，将基线推进到本次【扫描起始时间】
+            #    - 若存在详情部分抓取失败或批次推送失败，已成功的单号已在 seen_orders 去重，
+            #      此时保留原时间基线等待下一轮自动补抓/重推失败条目
+            if all_push_ok and not result.has_partial_failure:
+                checker.update_last_check_time(custom_time=result.scan_time)
+                checker.clear_error_state()
+            elif result.has_partial_failure:
+                warn_msg = "检测到新订单中有部分条目详情抓取失败，成功条目已推送，保留检查基线将在下一轮自动补抓"
+                logger.warning(f"⚠️ {warn_msg}")
+                _handle_check_failure(checker, notifier, warn_msg)
+            else:
+                logger.warning(
+                    "⚠️ 微信推送未完全成功，已保留原时间基线等待下次重试"
+                )
+
+        except FetchOrdersError as e:
+            logger.error(f"💥 本次抓取失败，保留原检查基线: {e}", exc_info=True)
+            _handle_check_failure(checker, notifier, str(e))
+        except Exception as e:
+            logger.error(f"💥 检查任务未预期异常: {e}", exc_info=True)
+            _handle_check_failure(checker, notifier, str(e))
+
+
+def get_upcoming_fire_times(trigger, count: int = 3) -> list[str]:
+    """安全计算接下来 count 个计划触发时间（传入带本地时区的 datetime）。"""
+    upcoming: list[str] = []
+    now_aware = datetime.now().astimezone()
+    prev = None
+    curr = now_aware
+    for _ in range(count):
+        nxt = trigger.get_next_fire_time(prev, curr)
+        if nxt is None:
+            break
+        upcoming.append(nxt.strftime("%Y-%m-%d %H:%M:%S"))
+        prev = nxt
+        curr = nxt
+    return upcoming
 
 
 def main():
@@ -122,18 +250,19 @@ def main():
         content = (
             f'<div style="font-family:sans-serif;padding:15px;border:1px solid #1a73e8;border-radius:8px;">'
             f'<h3 style="color:#1a73e8;margin-top:0;">🎉 监控服务测试通知</h3>'
-            f'<p><b>发送时间：</b>{now_str}</p>'
-            f'<p><b>系统状态：</b>后台监控服务及浏览器自动化已成功部署就绪</p>'
-            f'<p><b>通知渠道：</b>PushPlus 微信推送通道正常</p>'
+            f"<p><b>发送时间：</b>{now_str}</p>"
+            f"<p><b>系统状态：</b>后台监控服务及浏览器自动化已成功部署就绪</p>"
+            f"<p><b>通知渠道：</b>PushPlus 微信推送通道正常</p>"
             f'<hr style="border:none;border-top:1px dashed #ccc;"/>'
-            f'<p style="color:#666;font-size:12px;">系统工作时间：每日 08:00 - 18:00（每15分钟检测新订单）。</p>'
-            f'</div>'
+            f'<p style="color:#666;font-size:12px;">系统工作时间：每日 {config.WORK_HOUR_START:02d}:00 - {config.WORK_HOUR_END:02d}:00（每 {config.CHECK_INTERVAL} 分钟检测新订单）。</p>'
+            f"</div>"
         )
         ok = notifier._send(title, content)
         if ok:
             logger.info("✅ 测试通知发送成功！请查看微信推送。")
         else:
             logger.error("❌ 测试通知发送失败，请检查 PushPlus 配置。")
+            sys.exit(1)
         return
 
     if "--test-order" in sys.argv:
@@ -174,6 +303,7 @@ def main():
             logger.info("✅ 模拟订单测试卡片发送成功！请查看微信推送。")
         else:
             logger.error("❌ 模拟订单测试卡片发送失败，请检查 PushPlus 配置。")
+            sys.exit(1)
         return
 
     if "--once" in sys.argv:
@@ -181,48 +311,56 @@ def main():
         check_orders(force=True)
         return
 
+    from apscheduler.schedulers.blocking import BlockingScheduler
+
     logger.info("🚀 辽宁医保药品交易订单定时提醒服务启动")
     logger.info(
-        f"   运行时间: 每日 {config.WORK_HOUR_START}:00 - {config.WORK_HOUR_END}:00"
+        f"   运行时间: 每日 {config.WORK_HOUR_START:02d}:00 - {config.WORK_HOUR_END:02d}:00"
     )
-    logger.info(
-        f"   调度规律: 白天每隔 15 分钟 (08:00, 08:15, 08:30, 08:45 ... 18:00)"
-    )
+    logger.info(f"   检查间隔: 每 {config.CHECK_INTERVAL} 分钟")
+    logger.info(f"   回溯缓冲: {config.LOOKBACK_BUFFER_MINUTES} 分钟")
     logger.info(f"   无头模式: {config.HEADLESS}")
 
-    # 1. 服务启动时立即执行一次检查（如果在工作时间内）
-    if is_within_work_hours(datetime.now()):
-        logger.info("⚡ 服务启动，立即执行首次检查...")
-        check_orders()
-    else:
-        logger.info(
-            f"⚡ 当前非工作时间（{datetime.now().strftime('%H:%M')}），将在下一个工作节点开始执行。"
-        )
+    cred_errors = config.validate_credentials()
+    if cred_errors:
+        for err in cred_errors:
+            logger.error(f"❌ 配置校验失败: {err}")
+        sys.exit(1)
 
-    # 2. 启动定时调度器（CronTrigger 精准控制整点与半点）
-    scheduler = BlockingScheduler()
+    trigger = build_schedule_trigger()
 
-    # 每天 8-18 点，每 15 分钟执行一次
-    trigger = CronTrigger(
-        hour=f"{config.WORK_HOUR_START}-{config.WORK_HOUR_END}",
-        minute="0,15,30,45",
+    # 1. 服务启动时立即执行一次检查（如果在工作时间内，且距离下一计划点超过 60s 避免紧邻连跑）
+    now_aware = datetime.now().astimezone()
+    next_fire = trigger.get_next_fire_time(None, now_aware)
+    seconds_to_next = (
+        (next_fire - now_aware).total_seconds() if next_fire else 9999
     )
 
+    if is_within_work_hours(now_aware):
+        if seconds_to_next < 60:
+            logger.info(
+                f"⚡ 距离下一个定时节点仅剩 {int(seconds_to_next)}s，直接等待定时触发以避免重复登录..."
+            )
+        else:
+            logger.info("⚡ 服务启动，立即执行首次检查...")
+            check_orders()
+    else:
+        logger.info(
+            f"⚡ 当前非工作时间（{now_aware.strftime('%H:%M')}），将在下一个工作节点开始执行。"
+        )
+
+    # 2. 启动定时调度器
+    scheduler = BlockingScheduler()
     scheduler.add_job(
         check_orders,
         trigger=trigger,
         id="order_check",
         max_instances=1,        # 防止前次未结束导致重叠运行
+        coalesce=True,          # 多次延迟积压合并为一次执行
         misfire_grace_time=300,  # 允许 5 分钟内的延迟补偿
     )
 
-    # 打印接下来的 3 个计划执行时间点
-    next_runs = []
-    t = datetime.now()
-    for _ in range(3):
-        t = trigger.get_next_fire_time(t, t)
-        if t:
-            next_runs.append(t.strftime("%Y-%m-%d %H:%M:%S"))
+    next_runs = get_upcoming_fire_times(trigger, count=3)
     logger.info(f"📅 接下来计划触发的时间节点: {next_runs}")
 
     try:

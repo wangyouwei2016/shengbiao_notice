@@ -28,11 +28,14 @@ playwright install chromium
 echo "🌐 安装系统依赖（可能需要 sudo）..."
 playwright install-deps || echo "⚠️  install-deps 失败，可能需要 sudo 权限"
 
-# 复制并根据当前目录配置服务文件
+# 复制并根据当前目录动态生成服务文件（不再依赖固定的旧目录字符串）
 CURRENT_DIR="$(pwd)"
 if [ -d "/etc/systemd/system" ]; then
     echo "⚙️ 配置 systemd 服务 (安装目录: $CURRENT_DIR)..."
-    sed -e "s|/root/wife-shengbiao-notice/wife_work|$CURRENT_DIR|g" systemd/order-checker.service > /tmp/order-checker.service
+    sed -E \
+        -e "s|^WorkingDirectory=.*|WorkingDirectory=$CURRENT_DIR|" \
+        -e "s|^ExecStart=.*|ExecStart=$CURRENT_DIR/venv/bin/python main.py|" \
+        systemd/order-checker.service > /tmp/order-checker.service
     cp /tmp/order-checker.service /etc/systemd/system/order-checker.service 2>/dev/null && systemctl daemon-reload 2>/dev/null || echo "⚠️ 拷贝 service 文件需 root 权限"
     rm -f /tmp/order-checker.service
 fi
