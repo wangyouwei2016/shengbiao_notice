@@ -14,6 +14,13 @@ class CaptchaSolver:
         目标样式：灰底黑字，轻微噪点扭曲（如 "by3b"）。
         """
         result = self.ocr.classification(image_bytes)
-        cleaned = result.strip()
+        cleaned = self._clean(result)
         logger.info(f"验证码 OCR: '{result}' -> '{cleaned}'")
         return cleaned
+
+    @staticmethod
+    def _clean(text: str) -> str:
+        """去除空白/噪点，仅保留字母与数字。"""
+        if not text:
+            return ""
+        return "".join(ch for ch in text.strip() if ch.isalnum())

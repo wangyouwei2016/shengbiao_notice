@@ -8,6 +8,10 @@ import config
 logger = logging.getLogger(__name__)
 
 
+class FetchOrdersError(Exception):
+    """抓取订单失败（登录/导航/自动化异常），调用方不应推进检查基线。"""
+
+
 class BrowserAutomation:
     def __init__(self):
         self.solver = CaptchaSolver()
@@ -43,20 +47,37 @@ class BrowserAutomation:
             page = context.new_page()
 
             try:
-                # Step 1: 登录
-                if not self._login(page):
-                    logger.error("❌ 登录未能成功，放弃本次检查")
-                    return []
+                last_err = "未知错误"
+                for attempt in range(1, config.FETCH_MAX_ATTEMPTS + 1):
+                    logger.info(
+                        f"🔁 开始抓取尝试 {attempt}/{config.FETCH_MAX_ATTEMPTS}"
+                    )
+                    try:
+                        # Step 1: 登录
+                        if not self._login(page):
+                            last_err = "登录失败"
+                            raise FetchOrdersError(last_err)
 
-                # Step 2: 关闭首页弹窗并导航到「发货退货管理 -> 按订单发货」
-                if not self._navigate_to_order_list(page):
-                    logger.error("❌ 导航到订单列表失败")
-                    return []
+                        # Step 2: 关闭首页弹窗并导航到「发货退货管理 -> 按订单发货」
+                        if not self._navigate_to_order_list(page):
+                            last_err = "导航到订单列表失败"
+                            raise FetchOrdersError(last_err)
 
-                # Step 3: 扫描新订单
-                orders = self._fetch_new_orders(page, since)
-                return orders
+                        # Step 3: 扫描新订单
+                        return self._fetch_new_orders(page, since)
+                    except FetchOrdersError as e:
+                        last_err = str(e)
+                        logger.warning(
+                            f"⚠️ 第 {attempt}/{config.FETCH_MAX_ATTEMPTS} 次抓取失败: {e}"
+                        )
+                        if attempt < config.FETCH_MAX_ATTEMPTS:
+                            time.sleep(3)
 
+                logger.error("❌ 多次抓取尝试均失败，放弃本次检查")
+                raise FetchOrdersError(last_err)
+
+            except FetchOrdersError:
+                raise
             except Exception as e:
                 logger.error(f"自动化异常: {e}", exc_info=True)
                 try:
@@ -67,7 +88,7 @@ class BrowserAutomation:
                     logger.info("已保存错误截图到 logs/error_screenshot.png")
                 except Exception:
                     pass
-                return []
+                raise FetchOrdersError(f"自动化异常: {e}") from e
             finally:
                 browser.close()
 
@@ -75,52 +96,84 @@ class BrowserAutomation:
     #  登录
     # ──────────────────────────────────────────────
 
-    def _login(self, page: Page) -> bool:
-        """登录流程：账号密码 + OCR 验证码，失败自动重试。"""
+    def _open_login_page(self, page: Page) -> bool:
+        """打开登录页并等待账号输入框出现。失败返回 False，供上层重试。"""
         logger.info(f"正在访问登录页面: {config.LOGIN_URL}")
-        page.goto(config.LOGIN_URL, timeout=60000, wait_until="domcontentloaded")
-        time.sleep(2)
-
-        for attempt in range(config.CAPTCHA_MAX_RETRIES):
-            logger.info(
-                f"🔑 正在尝试登录 (第 {attempt + 1}/{config.CAPTCHA_MAX_RETRIES} 次)..."
+        try:
+            page.goto(
+                config.LOGIN_URL, timeout=60000, wait_until="domcontentloaded"
             )
+            page.locator('input[placeholder="请输入账号"]').wait_for(
+                state="visible", timeout=15000
+            )
+            return True
+        except Exception as e:
+            logger.warning(f"登录页加载失败: {e}")
+            return False
 
-            # 定位输入框
+    def _read_captcha(self, page: Page) -> tuple[object, str]:
+        """定位并识别验证码图片，返回 (验证码元素, 识别文本)。"""
+        captcha_img = page.locator("img.img-box").first
+        if not captcha_img.is_visible():
+            captcha_img = page.locator('img[src*="data:image"]').first
+        if not captcha_img.is_visible():
+            return None, ""
+        captcha_bytes = captcha_img.screenshot()
+        return captcha_img, self.solver.solve(captcha_bytes)
+
+    def _is_logged_in(self, page: Page) -> bool:
+        for selector in ["text=退出", "text=药品交易结算", "text=提醒列表"]:
+            try:
+                if page.locator(selector).first.is_visible():
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _login(self, page: Page) -> bool:
+        """登录流程：账号密码 + OCR 验证码，失败自动重试。
+
+        重试策略：
+        - 每次重试都重新打开登录页（避免页面元素失效 / 服务端会话过期）。
+        - 验证码错误或识别结果异常（非 4 位）时刷新验证码再试。
+        """
+        max_retries = config.CAPTCHA_MAX_RETRIES
+
+        for attempt in range(max_retries):
+            logger.info(f"🔑 正在尝试登录 (第 {attempt + 1}/{max_retries} 次)...")
+
+            # 每次都重新打开登录页，确保页面元素与验证码状态有效
+            if not self._open_login_page(page):
+                time.sleep(2)
+                continue
+
+            # 填写用户名与密码
             user_input = page.locator('input[placeholder="请输入账号"]')
             pwd_input = page.locator('input[placeholder="请输入密码"]')
             code_input = page.locator('input[placeholder="请输入验证码"]')
-
-            user_input.wait_for(state="visible", timeout=10000)
-
-            # 填写用户名与密码
             user_input.fill("")
             user_input.fill(config.USERNAME)
             pwd_input.fill("")
             pwd_input.fill(config.PASSWORD)
 
-            # 定位验证码图片
-            captcha_img = page.locator("img.img-box").first
-            if not captcha_img.is_visible():
-                # 备用定位
-                captcha_img = page.locator('img[src*="data:image"]').first
-
-            if not captcha_img.is_visible():
-                logger.error("无法找到验证码图片元素")
-                return False
-
-            # OCR 识别
-            captcha_bytes = captcha_img.screenshot()
-            captcha_text = self.solver.solve(captcha_bytes)
-            logger.info(f"验证码 OCR 结果: {captcha_text}")
-
-            if not captcha_text:
-                logger.warning("验证码识别为空，点击刷新")
-                captcha_img.click()
+            # 识别验证码
+            captcha_img, captcha_text = self._read_captcha(page)
+            if captcha_img is None:
+                logger.warning("无法找到验证码图片元素，重试...")
                 time.sleep(1.5)
                 continue
 
-            # 填入验证码
+            logger.info(f"验证码 OCR 结果: {captcha_text}")
+            # 站点验证码固定 4 位，长度异常直接刷新重试，避免浪费一次登录
+            if len(captcha_text) != 4:
+                logger.warning(f"验证码识别结果长度异常({len(captcha_text)})，刷新重试")
+                try:
+                    captcha_img.click()
+                except Exception:
+                    pass
+                time.sleep(1.5)
+                continue
+
             code_input.fill("")
             code_input.fill(captcha_text)
 
@@ -129,25 +182,15 @@ class BrowserAutomation:
                 'button.el-button--primary:has-text("登录")'
             ).first
             login_btn.click()
-            time.sleep(3)
 
-            # 判断是否登录成功
-            # 成功标志：出现“退出”或“辽宁药品”或者“您好”
-            is_logged_in = False
-            for selector in [
-                "text=退出",
-                "text=药品交易结算",
-                "text=提醒列表",
-            ]:
-                if page.locator(selector).first.is_visible():
-                    is_logged_in = True
-                    break
+            # 等待跳转（异步），最多 10 秒，轮询登录成功标志
+            for _ in range(20):
+                time.sleep(0.5)
+                if self._is_logged_in(page):
+                    logger.info("✅ 登录成功！")
+                    return True
 
-            if is_logged_in:
-                logger.info("✅ 登录成功！")
-                return True
-
-            # 检查是否有错误弹窗
+            # 输出错误弹窗内容便于排查
             msg_el = page.locator(".el-message__content").first
             if msg_el.is_visible():
                 try:
@@ -155,16 +198,15 @@ class BrowserAutomation:
                 except Exception:
                     pass
 
-            logger.warning("登录未跳转，准备刷新验证码重试...")
-            try:
-                captcha_img.click()
-            except Exception:
-                pass
-            time.sleep(1.5)
+            logger.warning("登录未成功，准备重新加载页面重试...")
+            time.sleep(1)
 
-        logger.error("❌ 验证码多次识别失败，达到最大重试次数")
+        logger.error("❌ 登录多次失败，达到最大重试次数")
         config.LOG_DIR.mkdir(parents=True, exist_ok=True)
-        page.screenshot(path=str(config.LOG_DIR / "login_failed.png"))
+        try:
+            page.screenshot(path=str(config.LOG_DIR / "login_failed.png"))
+        except Exception:
+            pass
         return False
 
     # ──────────────────────────────────────────────

@@ -4,7 +4,7 @@ from logging.handlers import RotatingFileHandler
 from datetime import datetime
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
-from browser_automation import BrowserAutomation
+from browser_automation import BrowserAutomation, FetchOrdersError
 from order_checker import OrderChecker
 from notifier import WeChatNotifier
 import config
@@ -81,6 +81,13 @@ def check_orders(force: bool = False):
         if not new_orders or push_ok:
             checker.update_last_check_time()
 
+    except FetchOrdersError as e:
+        # 抓取失败时不得推进检查基线，否则失败窗口内的订单会被永久漏掉
+        logger.error(f"💥 本次抓取失败，保留原检查基线: {e}", exc_info=True)
+        try:
+            notifier.send_error(str(e))
+        except Exception:
+            pass
     except Exception as e:
         logger.error(f"💥 检查任务异常: {e}", exc_info=True)
         try:
