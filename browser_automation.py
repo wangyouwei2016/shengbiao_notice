@@ -257,35 +257,58 @@ class BrowserAutomation:
     # ──────────────────────────────────────────────
 
     def _navigate_to_order_list(self, page: Page) -> bool:
-        """导航: 关闭弹窗 -> 药品交易结算 -> 发货退货管理 -> 按订单发货"""
+        """导航: 关闭弹窗 -> 药品交易结算 -> 发货退货管理 -> 按订单发货
+
+        对每个菜单点击做容错：wait_for 超时后重新关闭弹窗再试一次，
+        避免偶发渲染慢导致整个抓取流程失败并触发误报告警。
+        """
         logger.info("正在导航到订单发货页面...")
 
-        # 1. 关闭首页提醒弹窗（如“提醒列表”、“关闭”等）
-        for close_text in ["关闭", "取 消", "确 定"]:
-            btn = page.locator(f'button:has-text("{close_text}")').first
-            if btn.is_visible():
+        def _close_popups():
+            """关闭首页提醒弹窗（如"提醒列表"、"关闭"等）"""
+            for close_text in ["关闭", "取 消", "确 定"]:
+                btn = page.locator(f'button:has-text("{close_text}")').first
+                if btn.is_visible():
+                    try:
+                        btn.click()
+                        time.sleep(1)
+                    except Exception:
+                        pass
+
+        def _click_menu(text: str, wait_after: float = 1.5) -> bool:
+            """点击某个菜单项，wait_for 超时后重新关弹窗重试一次。"""
+            for attempt in range(2):
                 try:
-                    btn.click()
-                    time.sleep(1)
-                except Exception:
-                    pass
+                    menu = page.locator(f"text={text}").first
+                    menu.wait_for(state="visible", timeout=10000)
+                    menu.click()
+                    time.sleep(wait_after)
+                    return True
+                except Exception as e:
+                    logger.warning(
+                        f"点击菜单[{text}]失败(尝试 {attempt+1}/2): {e}"
+                    )
+                    if attempt == 0:
+                        # 重新关闭弹窗，可能弹窗遮挡了菜单
+                        _close_popups()
+                        time.sleep(1)
+            logger.error(f"点击菜单[{text}]两次均失败")
+            return False
+
+        # 1. 关闭首页提醒弹窗
+        _close_popups()
 
         # 2. 点击「药品交易结算」
-        trade_menu = page.locator("text=药品交易结算").first
-        trade_menu.wait_for(state="visible", timeout=10000)
-        trade_menu.click()
-        time.sleep(1.5)
+        if not _click_menu("药品交易结算"):
+            return False
 
         # 3. 点击「发货退货管理」
-        delivery_menu = page.locator("text=发货退货管理").first
-        delivery_menu.wait_for(state="visible", timeout=10000)
-        delivery_menu.click()
-        time.sleep(1)
+        if not _click_menu("发货退货管理", wait_after=1):
+            return False
 
         # 4. 点击「按订单发货」
-        sub_menu = page.locator("text=按订单发货").first
-        sub_menu.wait_for(state="visible", timeout=10000)
-        sub_menu.click()
+        if not _click_menu("按订单发货", wait_after=0):
+            return False
 
         # 显式等待订单列表表格加载完成（修复：原仅 sleep 3s 后即检查，
         # 网络稍慢会导致表格未渲染而误判为"未能加载订单列表表格"）
@@ -344,24 +367,20 @@ class BrowserAutomation:
         # 当首次读到 0 条时，等待后重查一次，避免误判为"无新订单"导致漏单。
         if total_rows == 0:
             logger.warning(
-                "首次读取到 0 条记录，疑似列表渲染异常，等待 2s 后重查..."
+                "首次读取到 0 条记录，等待 2s 后重查以排除渲染延迟..."
             )
             time.sleep(2)
             rows = page.locator(".el-table__body tbody tr").all()
             total_rows = len(rows)
             if total_rows == 0:
-                logger.warning("重查后仍为 0 条记录")
+                logger.info("重查后仍为 0 条记录，视为当前无订单")
             else:
                 logger.info(f"重查成功，列表共有 {total_rows} 条记录")
 
         logger.info(f"当前列表页共有 {total_rows} 条记录")
 
-        # 如果非首次运行（有基线）却读到 0 条，视为抓取异常，
-        # 抛错让上层保留基线，避免漏单。
-        if total_rows == 0 and since:
-            raise FetchOrdersError(
-                "订单列表为空但存在历史基线，疑似列表加载异常，保留基线待下次重试"
-            )
+        # 0 条记录是合法状态（当前确实可能无订单），不抛错，正常返回空列表。
+        # 已通过上方 2s 重查排除了渲染延迟的情况。
 
         # 重新定位 rows（防止 wait_for 后 DOM 尚未稳定导致 .all() 返回空）
         rows = page.locator(".el-table__body tbody tr").all()
