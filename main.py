@@ -10,19 +10,19 @@ from notifier import WeChatNotifier
 import config
 
 # ──── 日志配置 ────
+# 注意：service.sh 通过 nohup >> app.log 重定向 stdout，若同时配置 StreamHandler
+# 会导致每条日志写入两次。因此这里只配置 RotatingFileHandler，stdout 不再写日志。
 config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+_file_handler = RotatingFileHandler(
+    config.LOG_DIR / "app.log",
+    maxBytes=5 * 1024 * 1024,
+    backupCount=3,
+    encoding="utf-8",
+)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        RotatingFileHandler(
-            config.LOG_DIR / "app.log",
-            maxBytes=5 * 1024 * 1024,
-            backupCount=3,
-            encoding="utf-8",
-        ),
-        logging.StreamHandler(),
-    ],
+    handlers=[_file_handler],
 )
 logger = logging.getLogger(__name__)
 

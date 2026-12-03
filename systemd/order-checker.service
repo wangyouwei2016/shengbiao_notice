@@ -5,8 +5,8 @@ After=network.target
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/root/wife-shengbiao-notice/wife_work
-ExecStart=/root/wife-shengbiao-notice/wife_work/venv/bin/python main.py
+WorkingDirectory=/home/cicd/wywtest/shengbiao_notice
+ExecStart=/home/cicd/wywtest/shengbiao_notice/venv/bin/python main.py
 Restart=always
 RestartSec=30
 Environment=HEADLESS=true

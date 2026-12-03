@@ -71,7 +71,10 @@ class BrowserAutomation:
                             f"⚠️ 第 {attempt}/{config.FETCH_MAX_ATTEMPTS} 次抓取失败: {e}"
                         )
                         if attempt < config.FETCH_MAX_ATTEMPTS:
-                            time.sleep(3)
+                            # 指数退避：避免高频重试触发服务端限流(ERR_CONNECTION_RESET)
+                            backoff = 10 * attempt
+                            logger.info(f"⏳ 等待 {backoff}s 后重试，避免触发服务端限流...")
+                            time.sleep(backoff)
 
                 logger.error("❌ 多次抓取尝试均失败，放弃本次检查")
                 raise FetchOrdersError(last_err)
@@ -97,18 +100,50 @@ class BrowserAutomation:
     # ──────────────────────────────────────────────
 
     def _open_login_page(self, page: Page) -> bool:
-        """打开登录页并等待账号输入框出现。失败返回 False，供上层重试。"""
+        """打开登录页并等待账号输入框出现。失败返回 False，供上层重试。
+
+        修复要点：
+        - wait_until 使用 networkidle，确保 SPA 的异步渲染完成后再查找输入框
+          （domcontentloaded 时 Vue/Element UI 可能尚未挂载输入框，导致 15s 超时）。
+        - goto 本身做 2 次重试，并对 net::ERR_CONNECTION_RESET 等网络错误
+          增加退避，避免服务端限流雪崩。
+        """
         logger.info(f"正在访问登录页面: {config.LOGIN_URL}")
+        goto_err = None
+        for goto_attempt in range(3):
+            try:
+                page.goto(
+                    config.LOGIN_URL,
+                    timeout=60000,
+                    wait_until="networkidle",
+                )
+                break
+            except Exception as e:
+                goto_err = e
+                # ERR_CONNECTION_RESET / ERR_TIMED_OUT 等通常是服务端限流，
+                # 退避后重试，避免短时间内连续冲击服务端。
+                wait = 5 * (goto_attempt + 1)
+                logger.warning(
+                    f"登录页 goto 失败({goto_attempt+1}/3): {e}，{wait}s 后重试"
+                )
+                time.sleep(wait)
+        else:
+            logger.warning(f"登录页 goto 多次失败: {goto_err}")
+            return False
+
         try:
-            page.goto(
-                config.LOGIN_URL, timeout=60000, wait_until="domcontentloaded"
-            )
             page.locator('input[placeholder="请输入账号"]').wait_for(
-                state="visible", timeout=15000
+                state="visible", timeout=30000
             )
             return True
         except Exception as e:
-            logger.warning(f"登录页加载失败: {e}")
+            logger.warning(f"登录页账号输入框未出现: {e}")
+            # 保存截图辅助排查（页面可能被限流重定向到提示页）
+            try:
+                config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+                page.screenshot(path=str(config.LOG_DIR / "login_page_load_fail.png"))
+            except Exception:
+                pass
             return False
 
     def _read_captcha(self, page: Page) -> tuple[object, str]:
@@ -144,7 +179,10 @@ class BrowserAutomation:
 
             # 每次都重新打开登录页，确保页面元素与验证码状态有效
             if not self._open_login_page(page):
-                time.sleep(2)
+                # 登录页加载失败通常是服务端限流/网络抖动，指数退避
+                backoff = 5 * (attempt + 1)
+                logger.info(f"⏳ 等待 {backoff}s 后重试...")
+                time.sleep(backoff)
                 continue
 
             # 填写用户名与密码
@@ -160,7 +198,7 @@ class BrowserAutomation:
             captcha_img, captcha_text = self._read_captcha(page)
             if captcha_img is None:
                 logger.warning("无法找到验证码图片元素，重试...")
-                time.sleep(1.5)
+                time.sleep(3)
                 continue
 
             logger.info(f"验证码 OCR 结果: {captcha_text}")
@@ -171,7 +209,7 @@ class BrowserAutomation:
                     captcha_img.click()
                 except Exception:
                     pass
-                time.sleep(1.5)
+                time.sleep(3)
                 continue
 
             code_input.fill("")
@@ -199,7 +237,9 @@ class BrowserAutomation:
                     pass
 
             logger.warning("登录未成功，准备重新加载页面重试...")
-            time.sleep(1)
+            # 指数退避，避免短时间高频登录触发服务端限流
+            backoff = 3 * (attempt + 1)
+            time.sleep(backoff)
 
         logger.error("❌ 登录多次失败，达到最大重试次数")
         config.LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -243,15 +283,18 @@ class BrowserAutomation:
         sub_menu = page.locator("text=按订单发货").first
         sub_menu.wait_for(state="visible", timeout=10000)
         sub_menu.click()
-        time.sleep(3)
 
-        # 验证是否到达发货管理页面
-        if page.locator(".el-table__body").first.is_visible():
+        # 显式等待订单列表表格加载完成（修复：原仅 sleep 3s 后即检查，
+        # 网络稍慢会导致表格未渲染而误判为"未能加载订单列表表格"）
+        try:
+            page.locator(".el-table__body").first.wait_for(
+                state="visible", timeout=20000
+            )
             logger.info("✅ 已到达发货管理（按订单发货）列表页面")
             return True
-
-        logger.error("未能加载订单列表表格")
-        return False
+        except Exception:
+            logger.error("未能加载订单列表表格")
+            return False
 
     # ──────────────────────────────────────────────
     #  订单抓取
